@@ -108,6 +108,11 @@ export interface RecordWrite {
   committedAt?: string;
   /** The contract the log names, lower case. */
   contractAddress?: string;
+  /**
+   * A mirror's consensus timestamp for the log, as sent (`seconds.nanoseconds`). With `logIndex` it is where the log
+   * sits in the mirror's order: a mirror counts a log's index within its transaction, not within its block.
+   */
+  consensusTimestamp?: string;
 }
 
 /** A bounded search for some of a record's writes, newest first. */
@@ -123,6 +128,20 @@ export interface RecordWriteSearch {
   /** Seconds per window; a mirror refuses seven days or more. */
   windowSeconds?: number;
   now?: () => number;
+  /**
+   * Ask `done` only once a window has been read to its end, so what comes back never stops part way through one:
+   * the writes are then every write of the record from the oldest window read to the newest. A JSON-RPC search
+   * reads whole block ranges and always works this way.
+   */
+  wholeWindows?: boolean;
+  /**
+   * Wait out an answer of 429 and ask again, at most this many times in the whole search. Each wait is the answer's
+   * `Retry-After` in seconds where the runtime lets it be read, or `waitMs` otherwise, never longer than
+   * `maxWaitMs` or than what is left of the budget. Each ask counts as a request. Without this a 429 throws.
+   */
+  waitOut?: { times: number; waitMs: number; maxWaitMs: number; sleep?: (ms: number) => Promise<void> };
+  /** Called as each request is made, so a caller can count the requests of a search that throws. */
+  onRequest?: () => void;
 }
 
 export interface RecordWriteSearchResult {
@@ -361,6 +380,10 @@ export function createRpcRecordChainReader(options: RpcReaderOptions): RecordCha
       const writes: RecordWrite[] = [];
       const blockTimes = new Map<number, string>();
       let requests = 0;
+      const asked = () => {
+        requests += 1;
+        search.onRequest?.();
+      };
       const CUT = Symbol('cut');
       // One request inside what is left of the budget; CUT when the budget ends first.
       const within = async <T>(p: Promise<T>): Promise<T | typeof CUT> => {
@@ -383,13 +406,13 @@ export function createRpcRecordChainReader(options: RpcReaderOptions): RecordCha
       const found = await within(endpoint());
       if (found === CUT) return end('timeout');
       const { provider } = found;
-      requests += 1;
+      asked();
       const latest = await within(provider.getBlockNumber());
       if (latest === CUT) return end('timeout');
       for (let to = latest; to >= 0; to -= chunk) {
         if (search.done(writes)) return end('done');
         if (requests >= search.maxRequests || now() >= deadline) return end('limit');
-        requests += 1;
+        asked();
         const logs = await within(provider.getLogs({ address: contractAddress, topics: [RECORD_WRITTEN_TOPIC, key], fromBlock: Math.max(0, to - chunk + 1), toBlock: to }));
         if (logs === CUT) return end('timeout');
         for (const log of [...logs].reverse()) {
@@ -398,7 +421,7 @@ export function createRpcRecordChainReader(options: RpcReaderOptions): RecordCha
           let committedAt = blockTimes.get(log.blockNumber);
           if (committedAt === undefined) {
             if (requests >= search.maxRequests || now() >= deadline) return end('limit');
-            requests += 1;
+            asked();
             const block = await within(provider.getBlock(log.blockNumber));
             if (block === CUT) return end('timeout');
             if (!block || !Number.isSafeInteger(block.timestamp)) throw new Error(`getBlock ${log.blockNumber} returned no time`);

@@ -90,6 +90,21 @@ function committedAtOf(timestamp: unknown): string | undefined {
   return new Date(Number(seconds) * 1000 + Number(fraction.slice(0, 3))).toISOString();
 }
 
+/** A write search's page that the source answered with 429. Made here only: no answer's JSON can be one. */
+class SearchLimited {
+  constructor(readonly retryAfterMs: number | null) {}
+}
+
+/**
+ * The wait a 429 names, in milliseconds, from a `Retry-After` given in whole seconds. Null when the header is
+ * absent, is a date, or cannot be read: a browser shows a page the header of another origin only when that origin
+ * exposes it.
+ */
+function retryAfterMsOf(response: Pick<Response, 'headers'>): number | null {
+  const value = response.headers?.get?.('retry-after');
+  return typeof value === 'string' && /^\d{1,6}$/.test(value.trim()) ? Number(value.trim()) * 1000 : null;
+}
+
 interface MirrorLog {
   address: string;
   data: string;
@@ -344,13 +359,20 @@ export function createMirrorNodeRecordChainReader(options: MirrorNodeReaderOptio
     return out;
   }
 
-  /** One page of a write search: one attempt, no redirect followed, held to the size and count limits, cut off after `ms`. */
-  async function searchPage(path: string, ms: number): Promise<MirrorLogsPage | 'timeout'> {
+  /**
+   * One page of a write search: one attempt, no redirect followed, held to the size and count limits, cut off after
+   * `ms`. An answer of 429 comes back as `SearchLimited`, for the search to wait out or to throw.
+   */
+  async function searchPage(path: string, ms: number): Promise<MirrorLogsPage | 'timeout' | SearchLimited> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), ms);
     try {
       const response = await fetchImpl(`${base}${path}`, { headers: { accept: 'application/json' }, redirect: 'error', signal: controller.signal });
       if (isMirrorRedirect(response)) throw mirrorRefusal.redirect(path);
+      if (response.status === 429) {
+        await response.body?.cancel?.().catch(() => undefined);
+        return new SearchLimited(retryAfterMsOf(response));
+      }
       if (!response.ok) throw new Error(`mirror node ${response.status} for a record's writes`);
       const page = (await readMirrorJson(response, MIRROR_ANSWER_MAX_BYTES, path)) as MirrorLogsPage;
       // An answer that is no page at all (JSON null) throws here, as it always has, and the lookup says it was not read.
@@ -424,6 +446,7 @@ export function createMirrorNodeRecordChainReader(options: MirrorNodeReaderOptio
           logIndex: log.index,
           committedAt: committedAtOf(log.timestamp),
           contractAddress: typeof log.address === 'string' ? log.address.toLowerCase() : undefined,
+          ...(typeof log.timestamp === 'string' && CONSENSUS_TIMESTAMP.test(log.timestamp) ? { consensusTimestamp: log.timestamp } : {}),
         });
       }
       return out;
@@ -439,6 +462,7 @@ export function createMirrorNodeRecordChainReader(options: MirrorNodeReaderOptio
       let upper = Math.min(Number.isFinite(hint) ? Math.floor(hint / 1000) : nowSeconds, nowSeconds) + DAY_SECONDS;
       const writes: RecordWrite[] = [];
       let requests = 0;
+      let waits = 0;
       const end = (ended: RecordWriteSearchResult['ended']): RecordWriteSearchResult => ({ writes, ended, requests });
       while (!search.done(writes)) {
         if (upper <= 0) return end('limit');
@@ -448,8 +472,18 @@ export function createMirrorNodeRecordChainReader(options: MirrorNodeReaderOptio
           const left = deadline - now();
           if (requests >= search.maxRequests || left <= 0) return end('limit');
           requests += 1;
+          search.onRequest?.();
           const page = await searchPage(path, left);
           if (page === 'timeout') return end('timeout');
+          if (page instanceof SearchLimited) {
+            const waitOut = search.waitOut;
+            if (!waitOut || waits >= waitOut.times) throw new Error("mirror node 429 for a record's writes");
+            waits += 1;
+            const wait = Math.max(0, Math.min(waitOut.maxWaitMs, page.retryAfterMs ?? waitOut.waitMs));
+            if (wait >= deadline - now()) return end('limit');
+            await (waitOut.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))))(wait);
+            continue;
+          }
           for (const log of Array.isArray(page?.logs) ? page.logs : []) {
             // The shared parse holds the log to this record and this contract, as the page's finder does.
             const write = parseLedgerWriteLog(log, { topic0, recordKey: key, contractAddress });
@@ -465,9 +499,10 @@ export function createMirrorNodeRecordChainReader(options: MirrorNodeReaderOptio
               logIndex: write.logIndex ?? undefined,
               committedAt: write.committedAt,
               contractAddress: write.address,
+              consensusTimestamp: write.timestamp,
             });
           }
-          if (search.done(writes)) return end('done');
+          if (!search.wholeWindows && search.done(writes)) return end('done');
           const link = page?.links?.next;
           path = nextLogPath(link, { base, contract: contractAddress });
           // As in the scan: a link that leaves the source or this contract's log ends the lookup as not read, not as a shorter page.

@@ -1,13 +1,20 @@
 # Changelog
 
-## Unreleased
-
-Goes out as 0.6.0 with the export check (D-42); until then the checker reports its version as 0.5.6.
+## 0.6.0 - 2026-12-01
 
 ### Added
 
-- `pacspace-check evidence <evidence.json> [--offline | --source <url> | --rpc <url>]` checks a Shared Record evidence file (`shared-record-evidence/v1`, Full or For reviewers): both of the reader device's signatures over the file's JCS, that the device is one the file lists as confirmed or since revoked, each acknowledgment against the digest the link's own record committed, and each record and answer against the proof layer. Exit 0 passes, 1 fails, 2 is a usage error, a file it cannot read, or a check that could not run, and 3 is a proof layer it cannot reach, which claims no match. `--offline` names what it did not check.
-- `pacspace-check sample <evidence.json>` re-derives each sample request's picks from its seed and pool and fails a changed pick or pool.
+- `pacspace-check open` reads a Shared Record link to a list of records. It asks for the link's code, reads the list and each record's seal history, and checks every record against the proof layer. The link's address names the list, so a list that was changed, a record left out of it and a record served that is not on it all fail. The report says how many records match, names each one that does not match or was not checked, lists when each entry was committed, and shows the fields the link reveals. It never says every record matches while one was not checked. A record written to since the link served it is reported, and is not a failure.
+- `--full` with such a link reads each contract's whole log once and holds every record to it. It also shows a record that was set back to empty and written again before the first write the link serves, which the default read does not show. It reads from a mirror, not `--rpc`.
+- `open --copy <path>` keeps a copy of such a link (`shared-record-copy/v1`) in a new file only its owner can read. `pacspace-check <copy.json>` checks it again: every record against the proof layer, and the list against the link's address when `--link-file <path>` gives the link again. Neither asks anything of the link's host. The copy holds the revealed fields in clear, and never the part of the link after `#`, the code or the link's handle.
+- `open` names the address it reads a link from before it asks anything of it. A link on `records.pacspace.io` is read from `https://app.pacspace.io`. A link on any other address is read from that address, and is named as not a PacSpace address before a code is asked for and again beside the result. `--json` carries the same in a new `link` field.
+- Exit codes for a list of records, or a copy of one: 0 every record matches; 1 the list or a record does not match; 3 the link or a record was not checked and none failed.
+
+### Changed
+
+- The code of a link to a list is sent once. A code the host refuses is not sent again, because five wrong codes stop the link's code for everyone. When the host is limiting how often the link can be opened, the checker says so, with the wait the host names.
+- Reads of such a link's host are paced under its limits and wait out a `Retry-After`, three times at most and never longer than a minute. An answer larger than 16 MiB is not read, and no redirect is followed. A read that does not happen leaves its record "not checked", never "matches".
+- A Shared Record link made before links carried a list of their records is reported as not checked, with exit code 3, and no code is asked for.
 
 ## 0.5.6 - 2026-11-18
 

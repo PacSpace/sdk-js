@@ -14,6 +14,7 @@ import { decryptDisclosureV1, encryptDisclosureV1 } from '../records-crypto/disc
 import { concatBytes, hmacSha256, platformCrypto, randomBytes, sha256, utf8 } from '../records-crypto/platform-crypto';
 import { RECORD_DISCLOSURE_SCHEMA_V1, RECORD_DISCLOSURE_SCHEMA_V2, type RecordDisclosure } from '../records-crypto/record-disclosure-v1';
 import { workspacePublicKeyIdV1 } from '../records-crypto/wrap-shapes-v1';
+import { LINK_HANDLE_PATTERN } from './link-handle-v1';
 import { MLDSA65_PUBLIC_KEY_BYTES, es256PublicPointV1 } from './signed-acknowledgment-v2';
 import type { SigningPublicKeyJwkV1 } from './signed-acknowledgment-v1';
 
@@ -61,8 +62,8 @@ const hex = (bytes: Uint8Array) => Array.from(bytes, (b) => b.toString(16).padSt
 
 // ------------------------------------------------------------------ typed bindings (D-1)
 
-/** A trail link's handle as bindings take it: `csh1_` and base64url characters, never a colon. */
-const HANDLE = /^csh1_[A-Za-z0-9_-]{1,80}$/;
+/** A link's handle as bindings take it: either prefix (ADR 0021) and base64url characters, never a colon. */
+const HANDLE = LINK_HANDLE_PATTERN;
 /** A record key or wire id, a reference or a kind: printable, never a colon, so no two bindings can read alike. */
 const PART = /^[\x21-\x39\x3b-\x7e]{1,128}$/;
 const KIND = /^[a-z][a-z0-9-]{0,31}$/;

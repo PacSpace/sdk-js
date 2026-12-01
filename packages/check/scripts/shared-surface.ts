@@ -1,8 +1,9 @@
 // The exact part of @pacspace/shared the checker bundles: the shared
 // verifier, the published layouts, the two public-source readers, the seal
 // history and kept copy (seals-first A), record hash v2's disclosure and
-// history verifiers (R2), records-crypto for the held-file match, and the
-// encrypted history and copy file readers (L2g). The
+// history verifiers (R2), records-crypto for the held-file match, the
+// encrypted history and copy file readers (L2g), and the one check of a
+// link with a list of records with its kept copy (ADR 0021). The
 // build aliases `@pacspace/shared` to this file, so nothing else in that
 // package (server modules, email, passwords) can reach the published
 // checker; scripts/build.mjs refuses any input from outside these sources.
@@ -24,13 +25,9 @@ export { recordContentOfReceipt } from '../../shared/src/proof/semantic-receipt-
 export { decodeStateV1 } from '../../shared/src/proof/layout-document-v1';
 export { splitWordV1 } from '../../shared/src/proof/slot-encoding-v1';
 export type { LayoutRegistry } from '../../shared/src/proof/slot-encoding-v1';
-// R7: the evidence record and its acknowledgments, the device id and code a signature names, the seeded sample, and
-// the digest the index and reader records commit, and the two digests an acknowledgment names. A device's ML-DSA-65 signature is checked by dist/records-crypto.js,
-// loaded at run time (src/evidence/device-signature.ts).
-export * from '../../shared/src/records/shared-record-evidence-v1';
-export * from '../../shared/src/records/shared-record-ack-v2';
-export * from '../../shared/src/records/shared-record-ack-digests-v2';
-export { acknowledgmentKeyIdV2 } from '../../shared/src/records/signed-acknowledgment-v2';
-export { deviceCodeV1, deviceIdV1, drawSampleV1, samplePoolDigestV1 } from '../../shared/src/records/reader-crypto-v1';
-export { payloadDigestV1 } from '../../shared/src/records/trail-index-v1';
 export { canonicalizeJcs } from '../../shared/src/proof/jcs';
+// ADR 0021: a link with a list of records. The one check the Shared Record page also runs, with the address it
+// reads first, its pace to one source, and the kept copy both write.
+export * from '../../shared/src/records/shared-record-check-v1';
+export * from '../../shared/src/records/shared-record-pace-v1';
+export * from '../../shared/src/records/shared-record-copy-v1';

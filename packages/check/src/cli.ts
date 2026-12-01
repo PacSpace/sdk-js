@@ -13,8 +13,12 @@ import {
   RECORD_LINK_COPY_MAX_BYTES_V1,
   RECORD_LINK_COPY_SCHEMA_V1,
   RECORD_SEAL_HISTORY_SCHEMA_V1,
-  SHARED_RECORD_EVIDENCE_MAX_BYTES_V1,
+  readSharedRecordAddressV1,
+  readSharedRecordCopyV1,
+  SHARED_RECORD_COPY_MAX_BYTES_V1,
+  SHARED_RECORD_COPY_SCHEMA_V1,
   type HeldFile,
+  type SharedRecordCopyV1,
 } from '@pacspace/shared';
 import {
   CHECKER_NAME,
@@ -34,14 +38,14 @@ import {
   type CheckOptions,
   type HistoryFile,
 } from './check';
-import { runOpen } from './open';
+import { NOT_A_LINK_SENTENCE, runOpen } from './open';
+import { firstLineOf, OpenStop } from './open-io';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { checkRelease, DEFAULT_RELEASE_ORIGIN, releaseWords, type RawAnswer, type RawGet, type ReleaseAnchor } from './release';
 import { renderReport, TOO_LARGE_SENTENCE } from './report';
-import { checkEvidence, EvidenceFileError, readEvidenceFile, type EvidenceLine } from './evidence/evidence';
-import { EVIDENCE_WORDS } from './evidence/words';
-import { checkSamples } from './sample/sample';
+import { runSharedRecordCopy } from './shared-record-link';
+import { SHARED_RECORD_WORDS } from './shared-record-words';
 
 export interface CliArgs {
   file: string | null;
@@ -59,23 +63,24 @@ export interface CliArgs {
   key: string | null;
   /** `--no-lookup`: do not look up where each entry was committed. */
   noLookup: boolean;
+  /** With a kept copy of a link: the file holding the link's address, to compare the copy's list with. */
+  linkFile: string | null;
 }
 
 export const USAGE = `Usage: pacspace-check <history.json> [options]
        pacspace-check <history.json> --key <path>
-       pacspace-check open [--link-file <path>] [--access-code-file <path>] [--copy <path>] [--html <path>] [--source <url> | --rpc <url>] [--timeout <ms>] [--json]
+       pacspace-check <link-copy.json> [--link-file <path>] [--full] [--source <url> | --rpc <url>] [--timeout <ms>] [--json]
+       pacspace-check open [--link-file <path>] [--access-code-file <path>] [--copy <path>] [--html <path>] [--full] [--source <url> | --rpc <url>] [--timeout <ms>] [--json]
        pacspace-check release [--origin <url>] [--source <url> | --rpc <url>] [--timeout <ms>] [--json]
        pacspace-check release --origin <url> --release-record <record key>,<network id>,<contract>
-       pacspace-check evidence <evidence.json> [--offline | --source <url> | --rpc <url>] [--timeout <ms>] [--json]
-       pacspace-check sample <evidence.json> [--json]
 
 Checks a PacSpace record history file: every entry against what was
 committed, the file against its own fingerprint, and the record against
 the proof layer. open reads the record from the link's host, and release reads the key pages from the host it checks. Checking a file sends nothing to PacSpace.
 
-evidence checks an evidence record from a Shared Record link: its signature, and
-every record in it against the proof layer. sample re-derives each random
-request's picks from its seed.
+A link may show one record or a list of records. open checks every record
+of a list against the proof layer, and --copy keeps a copy of the list that
+can be checked again as a file.
 
 Options:
   --fingerprint <0x...>  the fingerprint printed on a statement; the checker
@@ -85,6 +90,7 @@ Options:
   --history <path>       the seal history or kept copy a disclosure is checked against
   --key <path>           the record key for an encrypted history, read from this file (- for stdin)
   --link-file <path>     open: read the link from this file instead of asking
+                         copy of a link: compare its list with the address of the link in this file
   --access-code-file <path>  open: read the access code from this file instead of asking
   --copy <path>          open: save a kept copy of what the link shows to a new file
   --html <path>          open: save the report as a page that opens without a network connection
@@ -93,13 +99,16 @@ Options:
                          the one known for the record's network
   --rpc <url>            read the proof layer over JSON-RPC at this URL
   --full                 also read every daily statement
+                         list of records, or a copy of one: read each contract's whole log
   --no-lookup            do not look up where each entry was committed
   --timeout <ms>         network timeout per read (default 10000)
+                         list of records: a read of the link's host (default 30000)
   --json                 print the report as JSON
   --version              print the checker's version
   --help                 print this text
 
 Exit codes: 0 the check passed as asked; 1 it did not, or the file you hold is not in it; 2 the history file, the link, a key, the file you hold, its blinding file or the arguments could not be used; 3 the proof layer or the link's host could not be reached. When more than one applies, 2 comes before 3, and 3 before 1.
+For a list of records, or a copy of one: 3 also when a record was not checked, and 1 comes before 3, so a record that does not match is reported even when another was not checked.
 `;
 
 export const BLINDING_FILE_INVALID_SENTENCE = 'This is not a valid blinding file.';
@@ -121,6 +130,7 @@ export function parseArgs(argv: string[]): CliArgs {
     history: null,
     key: null,
     noLookup: false,
+    linkFile: null,
   };
   const takeValue = (flag: string, index: number): string => {
     const value = argv[index + 1];
@@ -130,6 +140,10 @@ export function parseArgs(argv: string[]): CliArgs {
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     switch (arg) {
+      case '--link-file':
+        args.linkFile = takeValue(arg, index);
+        index += 1;
+        break;
       case '--help':
       case '-h':
         args.help = true;
@@ -220,6 +234,8 @@ export interface CliIo {
   fetchImpl?: typeof fetch;
   /** `release` reads files as the host sent them; Node's https client unless given. */
   rawGet?: RawGet;
+  /** A wait between requests to a link's host or to a proof layer source, or for a limit to pass; a timer unless given. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 /** Node's https (or http, for a local host) with no decoding, so a compressed body is read as sent. */
@@ -288,20 +304,74 @@ async function readRecordKey(io: CliIo, from: string): Promise<Uint8Array> {
   return bytes;
 }
 
-/** A history file's bytes, refused above its bound before it is parsed. */
-async function readHistoryFile(io: CliIo, path: string): Promise<{ file: HistoryFile; byteLength: number }> {
-  let bytes: Uint8Array;
+/** At most `max` bytes of the file at `path`, and one more when it is longer. */
+async function readFileWithin(io: CliIo, path: string, max: number): Promise<Uint8Array> {
   try {
-    bytes = await io.readBytes(resolve(path), RECORD_LINK_COPY_MAX_BYTES_V1 + 1);
+    return await io.readBytes(resolve(path), max + 1);
   } catch (error) {
     throw new ExitTwo(`The file could not be read: ${(error as Error).message}`);
   }
+}
+
+/** A history file from its bytes, refused above its bound before it is parsed. */
+function historyOfBytes(bytes: Uint8Array): { file: HistoryFile; byteLength: number } {
   if (bytes.length > RECORD_LINK_COPY_MAX_BYTES_V1) throw new ExitTwo(TOO_LARGE_SENTENCE);
   const file = parseHistoryFile(new TextDecoder().decode(bytes));
   if ((file.schema === RECORD_DISCLOSURE_SCHEMA_V1 || file.schema === RECORD_DISCLOSURE_SCHEMA_V2) && bytes.length > RECORD_DISCLOSURE_MAX_BYTES_V1) {
     throw new ExitTwo(TOO_LARGE_SENTENCE);
   }
   return { file, byteLength: bytes.length };
+}
+
+async function readHistoryFile(io: CliIo, path: string): Promise<{ file: HistoryFile; byteLength: number }> {
+  return historyOfBytes(await readFileWithin(io, path, RECORD_LINK_COPY_MAX_BYTES_V1));
+}
+
+/** The schema name of a copy of a link as its JSON carries it. A file is parsed as one only when its bytes hold this. */
+const LINK_COPY_MARK = Buffer.from(`"${SHARED_RECORD_COPY_SCHEMA_V1}"`, 'utf8');
+
+/**
+ * The file to check, read once: a kept copy of a link (`shared-record-copy/v1`) when it names itself one, and
+ * its bytes otherwise. A copy of a link may be far larger than any history file, so a file past a history's bound
+ * is read again to a copy's bound; only a copy of a link is accepted at that size, and a file that does not name
+ * itself one is never parsed here.
+ */
+async function readFileToCheck(io: CliIo, path: string): Promise<{ linkCopy: SharedRecordCopyV1 } | { bytes: Uint8Array }> {
+  let bytes = await readFileWithin(io, path, RECORD_LINK_COPY_MAX_BYTES_V1);
+  if (bytes.length > RECORD_LINK_COPY_MAX_BYTES_V1) {
+    bytes = await readFileWithin(io, path, SHARED_RECORD_COPY_MAX_BYTES_V1);
+    if (bytes.length > SHARED_RECORD_COPY_MAX_BYTES_V1) throw new ExitTwo(TOO_LARGE_SENTENCE);
+  }
+  if (!Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).includes(LINK_COPY_MARK)) return { bytes };
+  let json: unknown;
+  try {
+    json = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  } catch {
+    return { bytes };
+  }
+  if (!json || typeof json !== 'object' || (json as { schema?: unknown }).schema !== SHARED_RECORD_COPY_SCHEMA_V1) return { bytes };
+  const read = readSharedRecordCopyV1(json);
+  if (!read.ok) throw new ExitTwo(SHARED_RECORD_WORDS.copyNotRead);
+  return { linkCopy: read.copy };
+}
+
+/** A kept copy of a link, checked again: with the link's address when `--link-file` gives it, and without. */
+async function runLinkCopy(copy: SharedRecordCopyV1, args: CliArgs, io: CliIo): Promise<number> {
+  const unused: Array<[string, boolean]> = [
+    ['--fingerprint', args.statementFingerprint !== null],
+    ['--held-file', args.heldFile !== null],
+    ['--history', args.history !== null],
+    ['--key', args.key !== null],
+    ['--no-lookup', args.noLookup],
+  ];
+  const given = unused.find(([, set]) => set);
+  if (given) throw new ExitTwo(SHARED_RECORD_WORDS.copyOption(given[0]));
+  let address: ReturnType<typeof readSharedRecordAddressV1> = null;
+  if (args.linkFile) {
+    address = readSharedRecordAddressV1(await firstLineOf(io, args.linkFile));
+    if (!address) throw new ExitTwo(NOT_A_LINK_SENTENCE);
+  }
+  return runSharedRecordCopy({ copy, address, args: { source: args.source, full: args.full, timeoutMs: args.timeoutMs, json: args.json }, io });
 }
 
 /**
@@ -440,88 +510,9 @@ async function runRelease(argv: string[], io: CliIo): Promise<number> {
   return report.exitCode;
 }
 
-export interface EvidenceArgs {
-  file: string;
-  source: CheckOptions['source'];
-  timeoutMs: number | undefined;
-  json: boolean;
-}
-
-/** `evidence` takes the source options; `sample` reads the file alone. */
-export function parseEvidenceArgs(argv: string[], withSource: boolean): EvidenceArgs {
-  const args: Partial<EvidenceArgs> & { json: boolean } = { source: 'mirror', timeoutMs: undefined, json: false };
-  const takeValue = (flag: string, index: number): string => {
-    const value = argv[index + 1];
-    if (value === undefined || value.startsWith('--')) throw new UsageError(`${flag} needs a value.`);
-    return value;
-  };
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
-    if (arg === '--json') args.json = true;
-    else if (withSource && arg === '--offline') args.source = 'offline';
-    else if (withSource && arg === '--source') args.source = takeValue(arg, index++);
-    else if (withSource && arg === '--rpc') args.source = { rpc: takeValue(arg, index++) };
-    else if (withSource && arg === '--timeout') {
-      const parsed = Number(takeValue(arg, index++));
-      if (!Number.isFinite(parsed) || parsed <= 0) throw new UsageError('--timeout needs a number of milliseconds.');
-      args.timeoutMs = parsed;
-    } else if (arg.startsWith('--')) throw new UsageError(`Unknown option ${arg}.`);
-    else if (args.file) throw new UsageError('Pass one evidence file.');
-    else args.file = arg;
-  }
-  if (!args.file) throw new UsageError('Pass one evidence file.');
-  return args as EvidenceArgs;
-}
-
-/** The report as text: the checker and its version first (D-42), then one line per check. */
-export function renderEvidenceLines(lines: EvidenceLine[]): string {
-  return `${[`${CHECKER_NAME} ${CHECKER_VERSION}`, ...lines.map((l) => l.sentence)].join('\n')}\n`;
-}
-
-async function readEvidence(io: CliIo, path: string) {
-  let bytes: Uint8Array;
-  try {
-    bytes = await io.readBytes(resolve(path), SHARED_RECORD_EVIDENCE_MAX_BYTES_V1 + 1);
-  } catch (error) {
-    throw new ExitTwo(`The file could not be read: ${(error as Error).message}`);
-  }
-  if (bytes.length > SHARED_RECORD_EVIDENCE_MAX_BYTES_V1) throw new ExitTwo(EVIDENCE_WORDS.tooLarge);
-  let value: unknown;
-  try {
-    value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-  } catch {
-    throw new ExitTwo(EVIDENCE_WORDS.notEvidence);
-  }
-  return readEvidenceFile(value);
-}
-
-async function runEvidenceCommand(command: 'evidence' | 'sample', argv: string[], io: CliIo): Promise<number> {
-  let args: EvidenceArgs;
-  try {
-    args = parseEvidenceArgs(argv, command === 'evidence');
-  } catch (error) {
-    io.stderr(`${(error as Error).message}\n\n${USAGE}`);
-    return 2;
-  }
-  try {
-    const file = await readEvidence(io, args.file);
-    const report = command === 'evidence' ? await checkEvidence(file, { source: args.source, timeoutMs: args.timeoutMs, fetchImpl: io.fetchImpl }) : await checkSamples(file);
-    io.stdout(args.json ? `${JSON.stringify(report, null, 2)}\n` : renderEvidenceLines(report.lines));
-    return report.exitCode;
-  } catch (error) {
-    if (error instanceof ExitTwo || error instanceof EvidenceFileError || error instanceof HistoryFileError) {
-      io.stderr(`${error.message}\n`);
-      return 2;
-    }
-    io.stderr(`The check could not run: ${(error as Error).message}\n`);
-    return 2;
-  }
-}
-
 /** Run the checker; returns the exit code. Reads and writes only through `io`. */
 export async function runCli(argv: string[], io: CliIo): Promise<number> {
   if (argv[0] === 'release') return runRelease(argv.slice(1), io);
-  if (argv[0] === 'evidence' || argv[0] === 'sample') return runEvidenceCommand(argv[0], argv.slice(1), io);
   if (argv[0] === 'open') return runOpen(argv.slice(1), io);
   let args: CliArgs;
   try {
@@ -544,7 +535,10 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
   }
 
   try {
-    const { file } = await readHistoryFile(io, args.file);
+    const read = await readFileToCheck(io, args.file);
+    if ('linkCopy' in read) return await runLinkCopy(read.linkCopy, args, io);
+    if (args.linkFile) throw new ExitTwo(SHARED_RECORD_WORDS.linkFileOnlyForCopy);
+    const { file } = historyOfBytes(read.bytes);
     let history: HistoryFile | undefined;
     if (args.history) {
       if (file.schema !== RECORD_DISCLOSURE_SCHEMA_V1 && file.schema !== RECORD_DISCLOSURE_SCHEMA_V2) throw new ExitTwo(`${HISTORY_ONLY_FOR_DISCLOSURE_SENTENCE}\n\n${USAGE}`.trimEnd());
@@ -587,6 +581,10 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
     if (error instanceof ExitTwo || error instanceof HistoryFileError) {
       io.stderr(`${error.message}\n`);
       return 2;
+    }
+    if (error instanceof OpenStop) {
+      io.stderr(`${error.message}\n`);
+      return error.exitCode;
     }
     io.stderr(`The check could not run: ${(error as Error).message}\n`);
     return 2;
